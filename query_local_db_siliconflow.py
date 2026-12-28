@@ -1,81 +1,110 @@
-import os
+"""Textbook retrieval and source-grounded answers."""
+
+import argparse
+import re
+import shutil
+from collections import Counter
+from pathlib import Path
+
 from dotenv import load_dotenv
-from langchain_chroma import Chroma
+from rank_bm25 import BM25Plus
 
-# 从 langchain_embed_siliconflow.py 导入自定义的 SiliconFlowEmbeddings 类
-# 确保这两个文件在同一目录，或者 langchain_embed_siliconflow.py 在 Python 的搜索路径中
-from langchain_embed_siliconflow import SiliconFlowEmbeddings
+from langchain_embed_siliconflow import COLLECTION, client
+from siliconflow import DEFAULT_MODEL, SiliconFlow
 
-# 1. 加载环境变量
-load_dotenv()
-silicon_api_key = os.getenv("SILICON_API_KEY")
+ROOT = Path(__file__).resolve().parent
+BUNDLED = ROOT / "local_pdf_chroma_db_sf"
 
-if not silicon_api_key:
-    raise ValueError("在环境变量中未找到 SILICON_API_KEY。请在您的 .env 文件中设置它。")
 
-# 2. 定义 Chroma 数据库存储的目录和集合名称
-# 这些必须与 langchain_embed_siliconflow.py 中用于创建数据库的名称相匹配
-persist_directory = "./local_pdf_chroma_db_sf"
-collection_name = "sf_pdf_documents_collection"
+def open_index(path):
+    if path is None or path.resolve() == BUNDLED:
+        path = ROOT / ".rag/bundled"
+        if not path.exists():
+            shutil.copytree(BUNDLED, path)
+    if not (path / "chroma.sqlite3").is_file():
+        raise FileNotFoundError(f"找不到索引 {path}")
+    store = client(path).get_collection(COLLECTION, embedding_function=None)
+    config = store.metadata or {}
+    if not store.count() or store.count() != config.get("expected_count", 988):
+        raise ValueError("索引为空或不完整，请检查数据目录")
+    return store
 
-# 3. 初始化 SiliconFlow Embeddings 模型
-# 使用与创建数据库时相同的模型和参数
-embeddings = SiliconFlowEmbeddings(
-    api_key=silicon_api_key,
-    model_name="BAAI/bge-large-zh-v1.5",  # 确保与创建时使用的模型一致
-    # api_base_url 和 batch_size 等其他参数使用默认值即可，因为查询时通常是单个文本
-)
 
-# 4. 加载现有的 Chroma 数据库
-print(
-    f"正在从以下位置加载 Chroma 数据库: {persist_directory}，集合名称: {collection_name} (使用 SiliconFlow 嵌入)"
-)
-try:
-    if not os.path.exists(persist_directory):
-        print(f"错误: 持久化目录 '{persist_directory}' 未找到。")
-        print(
-            "请确保您已经运行了 langchain_embed_siliconflow.py 来创建数据库，或者路径正确。"
+def tokens(text):
+    for term in re.findall(r"[\u3400-\u9fff]+|[a-z0-9_]+", text.lower()):
+        if term.isascii() or len(term) == 1:
+            yield term
+        else:
+            yield from (term[i : i + 2] for i in range(len(term) - 1))
+
+
+def fuse(*rankings):
+    scores = Counter()
+    for ranking in rankings:
+        for rank, item in enumerate(ranking, 1):
+            scores[item] += 1 / (60 + rank)
+    return [item for item, _ in scores.most_common()]
+
+
+def retrieve(store, question, k, api=None, rerank=True):
+    data = store.get(include=["documents", "metadatas"])
+    docs = dict(zip(data["ids"], zip(data["documents"], data["metadatas"])))
+    limit = min(len(docs), max(16, k * 3))
+    corpus = [list(tokens(doc)) for doc in data["documents"]]
+    lexical = []
+    if any(corpus):
+        scores = BM25Plus(corpus, delta=0).get_scores(list(tokens(question)))
+        lexical = [data["ids"][i] for i in (-scores).argsort() if scores[i] > 0][:limit]
+    if api is None:
+        return [docs[i] for i in lexical[:k]]
+    if api.model != (store.metadata or {}).get("embed_model", DEFAULT_MODEL):
+        raise ValueError("EMBED_MODEL 与建库模型不一致")
+    dense = store.query(
+        query_embeddings=api.embed([question]), n_results=limit, include=[]
+    )["ids"][0]
+    candidates = [docs[i] for i in fuse(dense, lexical)[:limit]]
+    if rerank and candidates:
+        order = api.rerank(
+            question, [doc for doc, _ in candidates], min(k, len(candidates))
         )
-        exit()
-
-    vector_store = Chroma(
-        collection_name=collection_name,
-        persist_directory=persist_directory,
-        embedding_function=embeddings,  # 关键：使用相同的 embedding 函数实例
-    )
-    print("成功加载 Chroma 数据库。")
-except Exception as e:
-    print(f"加载 Chroma 数据库时出错: {e}")
-    print("请确保 persist_directory 路径正确且数据库文件完好无损。")
-    print(
-        "同时验证 collection_name 是否与创建时使用的名称匹配，以及 embedding_function 是否正确初始化。"
-    )
-    exit()
-
-# 5. 执行相似性搜索 (示例)
-# query = "什么是软件设计模式？" # 将此更改为您的查询
-# query = "解释一下什么是回归测试"
-query = "解释面向对象设计"
+        return [candidates[i] for i in order]
+    return candidates[:k]
 
 
-print(f"\n正在为以下内容执行相似性搜索: '{query}'")
+def location(meta):
+    page = meta["page"]
+    pdf = meta.get("pdf_page", page + 17)  # bundled index has 17 front-matter pages
+    source = meta["source"].replace("\\", "/")
+    return f"{source} · PDF 第 {pdf} 页" + (f" · 教材第 {page} 页" if page > 0 else "")
 
-try:
-    # k 是要检索的相似文档的数量
-    retrieved_docs = vector_store.similarity_search(query, k=5)  # 检索5个最相关的文档
 
-    if retrieved_docs:
-        print(f"\n找到 {len(retrieved_docs)} 个相关文档:")
-        for i, doc in enumerate(retrieved_docs):
-            print(f"\n--- 文档 {i+1}  ---")
+def main():
+    load_dotenv()
+    parser = argparse.ArgumentParser(description="教材混合检索与带引用问答")
+    parser.add_argument("question", nargs="?", default="解释面向对象设计")
+    parser.add_argument("--db", type=Path)
+    parser.add_argument("-k", type=int, default=5, choices=range(1, 11))
+    parser.add_argument("--offline", action="store_true", help="仅本地 BM25 检索")
+    parser.add_argument("--search-only", action="store_true", help="跳过生成")
+    parser.add_argument("--no-rerank", action="store_true", help="跳过重排序")
+    args = parser.parse_args()
+    try:
+        if not args.question.strip():
+            raise ValueError("问题不能为空")
+        api = None if args.offline else SiliconFlow()
+        hits = retrieve(
+            open_index(args.db), args.question, args.k, api, not args.no_rerank
+        )
+        if not hits:
+            print("没有匹配的教材片段")
+            return
+        if api and not args.search_only:
+            print(api.answer(args.question, [doc for doc, _ in hits]))
+        for i, (doc, meta) in enumerate(hits, 1):
+            print(f"\n[{i}] {location(meta)}\n{doc}")
+    except (OSError, ValueError, KeyError, TypeError, IndexError, RuntimeError) as exc:
+        parser.exit(1, f"查询失败：{exc}\n")
 
-            print(f"内容: {doc.page_content[:800]}...")  # 打印前800个字符
-            if doc.metadata and "source" in doc.metadata:
-                print(f"来源: {doc.metadata['source']}")
-            if doc.metadata and "page" in doc.metadata:
-                print(f"页码: {doc.metadata['page']}")
-    else:
-        print("未找到与您的查询相关的文档。")
 
-except Exception as e:
-    print(f"相似性搜索期间出错: {e}")
+if __name__ == "__main__":
+    main()
